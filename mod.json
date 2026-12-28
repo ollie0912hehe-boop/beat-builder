@@ -1,0 +1,9 @@
+{
+    "geode": "6.2.0",
+    "gd": { "win": "2.2091", "android": "2.2091", "mac": "2.2091", "ios": "2.2091" },
+    "version": "v1.0.0",
+    "id": "oliver.beat_builder",
+    "name": "Beat Builder",
+    "developer": "Oliver",
+    "description": "Builds and decorates a level on the beats of your song."
+}
