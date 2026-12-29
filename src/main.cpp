@@ -424,12 +424,16 @@ Out generate(Beats const& song, int diff, std::string layoutText, std::string lo
     return out;
 }
 
+// deletes the same way the editor's own delete button does
 void clearLayer(LevelEditorLayer* editor, int layer) {
-    std::vector<GameObject*> old;
+    auto old = CCArray::create(); // holds on to each object until the delete is finished
     for (auto obj : CCArrayExt<GameObject*>(editor->m_objects))
-        if (obj->m_editorLayer == layer) old.push_back(obj);
-    editor->m_editorUI->deselectAll();
-    for (auto obj : old) editor->removeObject(obj, true);
+        if (obj->m_editorLayer == layer) old->addObject(obj);
+    auto ui = editor->m_editorUI;
+    ui->deselectAll();
+    if (old->count() == 0) return;
+    ui->selectObjects(old, true);
+    ui->onDeleteSelected(nullptr);
 }
 
 void alert(char const* text) {
@@ -515,7 +519,7 @@ protected:
     bool init(LevelEditorLayer* editor) {
         if (!Popup::init(400.f, 250.f)) return false;
         m_editor = editor;
-        this->setTitle("Beat Builder 4");
+        this->setTitle("Beat Builder 4.1");
 
         constexpr char const* names[] = {"Easy", "Normal", "Hard", "Insane", "Demon"};
         for (int i = 0; i < 5; i++)
