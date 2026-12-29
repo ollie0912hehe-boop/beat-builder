@@ -2,6 +2,7 @@
 #include <set>
 #include <random>
 #include <sstream>
+#include <cstdio>
 #include <chrono>
 #include <Geode/modify/EditorPauseLayer.hpp>
 #include <Geode/ui/TextInput.hpp>
@@ -144,7 +145,8 @@ struct Out {
     std::vector<double> taps;
     std::set<std::pair<int, int>> cells;
     void obj(int id, double x, double y, int rot = 0) {
-        play += fmt::format("1,{},2,{:.1f},3,{:.1f},6,{},20,90;", id, x, y, rot);
+        play += fmt::format("1,{},2,{:.1f},3,{:.1f},6,{},20,90", id, x, y, rot);
+        play += id == 8 ? ",21,900,22,900;" : ";"; // spikes are black silhouettes
     }
     void block(int col, int row) {
         if (row >= 0 && cells.insert({col, row}).second)
@@ -331,9 +333,10 @@ Out generate(Beats const& song, int diff, std::string layoutText, std::string lo
         }
     }
 
-    // ---- decoration ----
+    // ---- decoration: few colours, one huge centrepiece that stays on screen, layers of shards ----
     std::mt19937 look(lookSeed ^ static_cast<unsigned>(std::hash<std::string>{}(lookText)));
     auto any = [&](int n) { return static_cast<int>(look() % n); };
+    auto has = [&](char const* w) { return lookText.find(w) != std::string::npos; };
     int id = any(9);
     for (int k = 0; k < 9; k++) {
         std::stringstream words(kThemes[k].words);
@@ -344,82 +347,120 @@ Out generate(Beats const& song, int diff, std::string layoutText, std::string lo
     struct Named { char const* word; int rgb[3]; };
     constexpr Named colors[] = {{"red", {255, 40, 30}}, {"orange", {255, 140, 0}}, {"yellow", {255, 230, 40}},
         {"green", {60, 255, 110}}, {"blue", {60, 160, 255}}, {"purple", {185, 90, 255}}, {"pink", {255, 95, 200}},
-        {"white", {255, 255, 255}}};
+        {"cyan", {0, 255, 255}}};
+    bool recolored = false;
     for (auto const& n : colors)
-        if (lookText.find(n.word) != std::string::npos) for (int k = 0; k < 3; k++) th.accent[k] = n.rgb[k];
-    bool calm = lookText.find("calm") != std::string::npos || lookText.find("minimal") != std::string::npos;
-    bool wild = lookText.find("crazy") != std::string::npos || lookText.find("intense") != std::string::npos || diff == 4;
-    int style = any(4);
+        if (has(n.word)) { recolored = true; for (int k = 0; k < 3; k++) th.accent[k] = n.rgb[k]; }
+    int emblem = has("skull") ? 1596 : has("heart") ? 1587 : has("crystal") ? 3086 : has("saw") || has("gear") ? 1707
+               : has("star") ? 1519 : 0;
+    bool eye = has("cyclop") || has("eye") || (!emblem && (id == 0 || id == 2 || id == 4));
+    if (!emblem) emblem = th.prop;
+    bool light = has("cyclop") || has("white") || has("light");
+    if (has("cyclop") && !recolored) { th.accent[0] = 0; th.accent[1] = th.accent[2] = 255; }
+    bool calm = has("calm") || has("minimal");
+    bool wild = has("crazy") || has("intense") || diff == 4;
+
+    constexpr int ink[3] = {0, 0, 0}, white[3] = {255, 255, 255}, snow[3] = {226, 230, 234}, slate[3] = {105, 112, 125};
+    int const* paper = light ? snow : th.bg;
+    int const* mid = light ? slate : th.accent;
+    out.color(0, 1000, paper, 1);
+    out.color(0, 1001, ink, 1);
+    out.color(0, 1002, th.accent, 1);
+    out.color(0, 900, ink, 1);
+    out.color(0, 901, th.accent, 1);
+    out.color(0, 902, th.accent, 1, 1, 0.35);
+    out.color(0, 903, mid, 1, 0, 0.16);
+    out.color(0, 904, mid, 1, 0, 0.35);
+    out.color(0, 905, ink, 1, 0, 0);
+    out.color(0, 906, ink, 1, 0, 0.45);
+    out.color(0, 907, white, 1);
+
+    // any sprite stretched to w by h; z is the layer, order sorts inside it
+    auto shape = [&](int obj, double x, double y, int ch, double w, double h, int order, int z, int rot = 0, int group = 0) {
+        double base = obj == 497 ? 50 : obj == 236 ? 50 : 30;
+        out.deco += fmt::format("1,{},2,{:.1f},3,{:.1f},21,{},22,{},24,{},25,{},128,{:.2f},129,{:.2f},6,{},96,1,121,1,64,1,67,1,20,91",
+            obj, x, y, ch, ch, z, order, w / base, h / base, rot);
+        if (group) out.deco += fmt::format(",57,{}", group);
+        out.deco += ";";
+    };
+
+    // the centrepiece follows the player, so it is always in view
+    double cx = 170, cy = 205;
+    shape(497, cx, cy, 902, 262, 262, 1, -1, 0, 902); // soft glow
+    shape(236, cx, cy, 901, 224, 224, 2, -1, 0, 902); // thin rim, mostly behind the black
+    shape(497, cx, cy, 900, 206, 206, 3, -1, 0, 902);
+    if (eye) {
+        shape(497, cx, cy - 18, 901, 134, 112, 4, -1, 0, 902);
+        shape(497, cx, cy - 30, 907, 90, 74, 5, -1, 0, 902);
+        shape(497, cx, cy - 30, 900, 24, 46, 6, -1, 0, 902); // pupil
+        shape(497, cx - 16, cy - 16, 907, 16, 16, 8, -1, 0, 902);
+    } else {
+        shape(236, cx, cy - 10, 901, 150, 150, 4, -1, 0, 902);
+        shape(emblem, cx, cy - 10, 901, 90, 90, 5, -1, 0, 902);
+    }
+    shape(497, cx + 34, cy + 16, 906, 86, 86, 7, -1, 0, 902);
+    double length = size ? grid.back().time : 0;
+    out.trig(901, 0, fmt::format("28,0,29,0,10,{:.0f},30,0,51,902,58,1,143,1", length + 5));
 
     for (auto const& cell : out.cells) {
         int c = cell.first, r = cell.second;
         double x = c * 30 + 15, y = r * 30 + 15;
         auto open = [&](int dc, int dr) { return !out.cells.count({c + dc, r + dr}); };
         out.art(211, x, y, 900, 3);
-        if (open(0, 1)) { out.art(468, x, y + 14, 901, 5); out.art(503, x, y + 25, 902, 3); }
-        if (open(0, -1) && r > 0) { out.art(468, x, y - 14, 901, 5); out.art(503, x, y - 25, 902, 3, 1, 180); }
+        if (open(0, 1)) out.art(468, x, y + 14, 901, 5);
+        if (open(0, -1) && r > 0) out.art(468, x, y - 14, 901, 5);
         if (open(-1, 0)) out.art(468, x - 14, y, 901, 5, 1, 90);
         if (open(1, 0)) out.art(468, x + 14, y, 901, 5, 1, 90);
-        if (style == 0 && (c + r) % 2 == 0) out.art(467, x, y, 906, 5, 0.6);
-        if (style == 1) out.art(468, x, y, 906, 5, 1, 45);
-        if (style == 2 && r % 2 == 0) out.art(468, x, y, 906, 5);
-        if (style == 3 && (c * 3 + r) % 4 == 0) out.art(211, x, y, 906, 5, 0.3, 45);
+    }
+    std::stringstream placed(out.play); // a bright sliver inside every black spike
+    for (std::string e; std::getline(placed, e, ';');) {
+        double sx = 0, sy = 0;
+        int rot = 0;
+        if (std::sscanf(e.c_str(), "1,8,2,%lf,3,%lf,6,%d", &sx, &sy, &rot) == 3)
+            out.art(8, sx, sy + (rot ? 5 : -5), 901, 5, 0.5, rot);
     }
 
-    int mix[3];
-    for (int k = 0; k < 3; k++) mix[k] = (th.bg[k] * 2 + th.accent[k]) / 3;
-    out.color(0, 900, th.body, 1);
-    out.color(0, 901, th.accent, 1);
-    out.color(0, 1002, th.accent, 1);
-    out.color(0, 902, th.accent, 1, 1, 0.35);
-    out.color(0, 903, mix, 1, 0, 0.45);
-    out.color(0, 904, th.accent, 1, 0, 0.6);
-    out.color(0, 905, th.body, 1, 0, 0);
-    out.color(0, 906, th.accent, 1, 1, 0.3);
-    out.color(0, 907, th.body, 1, 0, 0.4);
     double beat = period * kSpeed;
-    std::stringstream placed(out.play); // red hot glow under every spike
-    for (std::string e; std::getline(placed, e, ';');)
-        if (e.starts_with("1,8,2,")) out.art(503, std::stod(e.substr(6)), 26, 902, 3, 1.4);
     for (int i = first, n = 0; i < size; i += 2, n++) {
         double x = xAt(i);
         bool loudPart = average(grid, i - 16, i + 16) > global * 1.1f;
-        // layered scenery: far towers, nearer towers with lit tops, then a glowing floor
-        for (int f = 0, tall = 1 + any(th.skyline == 3 ? 2 : 4); f < tall; f++)
-            out.art(211, x + any(30), 45 + f * 87, 903, -3, 2.9);
-        if (n % 2 == 1) {
-            int tall = 1 + any(3);
-            for (int f = 0; f < tall; f++) out.art(211, x, 30 + f * 58, 907, -1, 1.9);
-            out.art(468, x, tall * 58 + 2, 904, 1, 1.9);
-            if (th.skyline == 1) out.art(39, x, tall * 58 + 12, 907, -1, 1.9);
-            for (int f = 0; f < tall; f++) out.art(211, x, 30 + f * 58, 904, 1, 0.3, 45);
+        double tall = 150 + any(190), slim = 70 + any(80);
+        shape(331, x + any(60), tall / 2, 903, slim, tall, 1, -3);                 // far shards
+        tall = 60 + any(90);
+        shape(331, x + 40 + any(60), tall / 2, 904, 30 + any(30), tall, 2, -3);    // near shards
+        tall = 100 + any(130);
+        shape(331, x + beat / 2 + any(40), tall / 2, 903, 36 + any(40), tall, 1, -3);
+        if (n % 3 == 0)                                                            // drifting shards
+            shape(331, x + any(90), 120 + any(190), 904, 16 + any(30), 50 + any(90), 3, -3, any(360), 900);
+        for (int g = 0; g * 38 < beat; g++) shape(331, x + g * 38, 11, 904, 13, 22, 4, 3);
+        if (n % (calm ? 10 : 6) == 3) { // glowing bubble cluster
+            double bx = x + any(80), by = 215 + any(80);
+            shape(497, bx, by, 902, 96, 96, 4, -1);
+            shape(497, bx, by, 901, 28, 28, 5, -1);
+            shape(236, bx, by, 901, 44, 44, 6, -1);
+            for (int k = 0; k < 5; k++) {
+                double s = 9 + any(14);
+                shape(236, bx + any(90) - 45, by + any(90) - 45, 901, s, s, 7, -1);
+            }
         }
-        for (int g = 0; g * 60 < beat; g++) {
-            out.art(503, x + g * 60, 20, 902, 1, 2);
-            out.art(468, x + g * 60, 1, 901, 5, 2);
-        }
-        if (n % 4 == 2) out.art(th.prop, x, 190 + any(90), 904, -3, 2.5 + any(3) / 2.0);
-        if (n % 4 == 0) for (int f = 0, len = 2 + any(4); f < len; f++) out.art(41, x + 40, 345 - f * 30, 904, 1);
-        if (!calm || n % 4 == 0) out.art(1764, x + any(int(beat)), 60 + any(260), 904, -1, 0.4 + any(8) / 10.0);
-        if (n % (calm ? 8 : 3) == 1) out.art(any(3) ? th.prop : th.prop2, x, 255 + any(80), 904, -1, 0.8 + any(10) / 10.0, any(4) * 15);
+        if (!calm && n % 2 == 0) out.art(1764, x + any(static_cast<int>(beat)), 50 + any(270), 901, -1, 0.3 + any(5) / 10.0);
         if (grid[i].power > global * 0.15f) {
+            out.pulse(x, 901, th.accent, period * 0.6);
             out.pulse(x, 902, th.accent, period * 0.6);
-            if (n % 4 == 0) out.pulse(x, 901, th.accent, period);
-            if (loudPart && !calm && n % 2 == 0) out.pulse(x, 1000, th.bg, period * 0.8);
+            if (loudPart && !light && !calm && n % 2 == 0) out.pulse(x, 1000, th.bg, period * 0.8);
         }
         if (wild && loudPart && n % 4 == 2) out.trig(1520, x, "10,0.2,75,2,84,0");
     }
+    out.trig(1346, 0, fmt::format("10,{:.0f},68,{:.0f},51,900", length + 5, length * 25));
     for (size_t s = 0; s < sections.size(); s++) {
         double x = sections[s].first;
         int mode = sections[s].second;
-        double k = 0.7 + any(8) / 10.0;
-        out.color(x, 1000, th.bg, k);
-        out.color(x, 1001, th.ground, k);
-        constexpr int enter[] = {22, 23, 24, 27, 28};
-        out.trig(enter[any(5)], x, "10,0.5");
+        out.color(x, 1000, paper, s % 2 ? 0.88 : 1);
+        constexpr int enter[] = {22, 23, 24, 27};
+        out.trig(enter[any(4)], x, "10,0.5");
         out.trig(1913, x, fmt::format("10,0.7,30,1,85,2,371,{}", mode == 2 || mode == 3 ? 0.85 : mode ? 1.1 : 1.0));
         out.trig(1916, x, fmt::format("28,{},29,{},10,0.7,30,1,85,2", any(4), mode ? 0 : any(3)));
-        out.trig(2015, x, fmt::format("10,0.8,30,1,85,2,68,{}", calm || s % 2 == 0 ? 0 : (any(2) ? 1 : -1) * (wild ? 12 : 5)));
+        out.trig(2015, x, fmt::format("10,0.8,30,1,85,2,68,{}", calm || s % 2 == 0 ? 0 : (any(2) ? 1 : -1) * (wild ? 10 : 4)));
     }
     return out;
 }
@@ -519,7 +560,7 @@ protected:
     bool init(LevelEditorLayer* editor) {
         if (!Popup::init(400.f, 250.f)) return false;
         m_editor = editor;
-        this->setTitle("Beat Builder 4.1");
+        this->setTitle("Beat Builder 5");
 
         constexpr char const* names[] = {"Easy", "Normal", "Hard", "Insane", "Demon"};
         for (int i = 0; i < 5; i++)
@@ -534,7 +575,7 @@ protected:
         m_style->setString(Mod::get()->getSavedValue<std::string>("style", ""));
         m_mainLayer->addChildAtPosition(m_style, Anchor::Center, {0.f, -5.f});
 
-        auto hint = CCLabelBMFont::create("Try: demon red crazy, jolly, ocean calm, wave ship", "chatFont.fnt");
+        auto hint = CCLabelBMFont::create("Try: demon cyclops, demon red skull, jolly heart", "chatFont.fnt");
         hint->setScale(0.7f);
         m_mainLayer->addChildAtPosition(hint, Anchor::Center, {0.f, -35.f});
 
