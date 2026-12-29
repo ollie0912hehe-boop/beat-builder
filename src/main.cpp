@@ -1,12 +1,15 @@
 #include <Geode/Geode.hpp>
 #include <set>
+#include <random>
+#include <sstream>
+#include <chrono>
 #include <Geode/modify/EditorPauseLayer.hpp>
 #include <Geode/ui/TextInput.hpp>
 
 using namespace geode::prelude;
 
 namespace {
-constexpr double kSpeed = 311.58;   // level units per second at 1x speed
+double kSpeed = 311.58;           // set by difficulty   // level units per second at 1x speed
 constexpr double kTau = 6.283185307179586;
 constexpr int kPlayLayer = 90;      // editor layers this mod owns
 constexpr int kDecoLayer = 91;
@@ -117,234 +120,306 @@ float average(std::vector<Tick> const& grid, int from, int to) {
     return n ? sum / n : 0.f;
 }
 
-// ---- level generator: the level is built around the cube's path ----
-constexpr double kJumpV = 603.7, kGravity = 2794; // cube physics at 1x speed
-
+// ---- level generator ----
+double kJumpV = 603.7;
+constexpr double kGravity = 2794;
 double rise(double d) { double t = d / kSpeed; return kJumpV * t - kGravity * t * t / 2; }
 double landDistance(double dh) { return kSpeed * (kJumpV + std::sqrt(kJumpV * kJumpV - 2 * kGravity * dh)) / kGravity; }
 
-struct Theme { char const* name; int bg[3], ground[3], accent[3], alt[3], body[3]; int prop, sky; };
+struct Theme { char const* name; char const* words; int bg[3], ground[3], accent[3], body[3]; int prop, prop2, skyline; };
 constexpr Theme kThemes[] = {
-    {"Neon", {14, 8, 45}, {25, 12, 70}, {0, 255, 255}, {255, 0, 200}, {30, 20, 70}, 236, 1764},
-    {"Jolly", {70, 165, 255}, {60, 190, 120}, {255, 255, 255}, {255, 210, 60}, {255, 100, 165}, 1587, 48},
-    {"Demon", {50, 0, 0}, {20, 0, 0}, {255, 35, 20}, {255, 135, 0}, {25, 0, 0}, 1596, 1707},
-    {"Ice", {25, 80, 150}, {70, 140, 210}, {230, 250, 255}, {110, 215, 255}, {35, 70, 125}, 3086, 1764},
-    {"Galaxy", {18, 5, 48}, {40, 10, 85}, {195, 135, 255}, {255, 185, 255}, {35, 12, 70}, 1519, 1519},
+    {"Neon", "neon cyber tech city", {14, 8, 45}, {25, 12, 70}, {0, 255, 255}, {18, 14, 50}, 236, 1764, 0},
+    {"Jolly", "happy jolly fun candy christmas cute", {80, 175, 255}, {70, 190, 110}, {255, 255, 255}, {235, 80, 150}, 1587, 1519, 3},
+    {"Demon", "demon hell evil dark scary horror blood", {60, 0, 0}, {25, 0, 0}, {255, 30, 20}, {10, 0, 0}, 1707, 1596, 1},
+    {"Ice", "ice snow winter cold frozen", {30, 90, 165}, {90, 160, 225}, {230, 250, 255}, {30, 65, 120}, 3086, 1519, 1},
+    {"Galaxy", "space galaxy star night dream", {16, 4, 45}, {40, 10, 85}, {200, 140, 255}, {25, 8, 55}, 1519, 236, 2},
+    {"Lava", "lava fire volcano orange", {75, 22, 0}, {45, 10, 0}, {255, 160, 20}, {35, 10, 5}, 1707, 236, 1},
+    {"Ocean", "ocean water sea underwater beach", {0, 60, 110}, {0, 40, 80}, {60, 255, 220}, {0, 30, 60}, 236, 1764, 2},
+    {"Forest", "forest jungle nature green", {15, 70, 45}, {10, 45, 25}, {170, 255, 90}, {12, 40, 22}, 48, 1764, 1},
+    {"Sunset", "sunset retro vapor pink summer", {120, 35, 100}, {60, 15, 70}, {255, 200, 80}, {50, 12, 60}, 236, 48, 0},
 };
 
-Theme makeTheme(std::string text, double bpm) {
-    for (auto& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    auto has = [&](std::initializer_list<char const*> words) {
-        for (auto w : words) if (text.find(w) != std::string::npos) return true;
-        return false;
-    };
-    int id = bpm >= 145 ? 2 : bpm < 110 ? 3 : static_cast<int>(bpm) % 2 ? 4 : 0; // auto pick
-    if (has({"neon", "cyber", "tech"})) id = 0;
-    if (has({"happy", "jolly", "fun", "christmas", "candy", "cute"})) id = 1;
-    if (has({"demon", "hell", "evil", "dark", "scary", "fire"})) id = 2;
-    if (has({"ice", "snow", "winter", "chill", "calm"})) id = 3;
-    if (has({"space", "galaxy", "star"})) id = 4;
-    Theme theme = kThemes[id];
-    struct Color { char const* word; int rgb[3]; };
-    constexpr Color colors[] = {{"red", {255, 35, 20}}, {"orange", {255, 140, 0}}, {"yellow", {255, 230, 40}},
-        {"green", {60, 255, 110}}, {"blue", {50, 150, 255}}, {"purple", {180, 90, 255}}, {"pink", {255, 90, 200}}};
-    for (auto const& c : colors)
-        if (has({c.word})) for (int k = 0; k < 3; k++) theme.accent[k] = c.rgb[k];
-    return theme;
-}
-
 struct Out {
-    std::string play, deco;
+    std::string play, deco, name;
     std::vector<double> taps;
-    std::set<std::pair<int, int>> cells; // block grid, drawn after the layout is known
-    void obj(int id, double x, double y, int rot = 0) { // gameplay object
+    std::set<std::pair<int, int>> cells;
+    void obj(int id, double x, double y, int rot = 0) {
         play += fmt::format("1,{},2,{:.1f},3,{:.1f},6,{},20,90;", id, x, y, rot);
     }
     void block(int col, int row) {
-        if (row >= 0 && cells.insert({col, row}).second) // invisible hitbox
+        if (row >= 0 && cells.insert({col, row}).second)
             play += fmt::format("1,1,2,{},3,{},21,905,22,905,96,1,20,90;", col * 30 + 15, row * 30 + 15);
     }
-    void art(int id, double x, double y, int channel, int z, double scale = 1, int rot = 0, int group = 0) {
-        deco += fmt::format("1,{},2,{:.1f},3,{:.1f},21,{},22,{},24,{},32,{:.2f},6,{},96,1,121,1,20,91",
-            id, x, y, channel, channel, z, scale, rot);
-        if (group) deco += fmt::format(",57,{}", group);
-        deco += ";";
+    void art(int id, double x, double y, int ch, int z, double scale = 1, int rot = 0) {
+        deco += fmt::format("1,{},2,{:.1f},3,{:.1f},21,{},22,{},24,{},32,{:.2f},6,{},96,1,121,1,20,91;",
+            id, x, y, ch, ch, z, scale, rot);
     }
     void trig(int id, double x, std::string const& keys) {
         deco += fmt::format("1,{},2,{:.1f},3,{},{},20,91;", id, x, 400 + id % 300, keys);
     }
-    void color(double x, int channel, int const* c, double boost, int blend = 0, double alpha = 1) {
-        trig(899, x, fmt::format("7,{},8,{},9,{},10,0.4,23,{},17,{},35,{:.2f}",
-            std::min(255, int(c[0] * boost)), std::min(255, int(c[1] * boost)), std::min(255, int(c[2] * boost)),
-            channel, blend, alpha));
+    void color(double x, int ch, int const* c, double k, int blend = 0, double alpha = 1) {
+        trig(899, x, fmt::format("7,{},8,{},9,{},10,0.4,23,{},17,{},35,{:.2f}", std::min(255, int(c[0] * k)),
+            std::min(255, int(c[1] * k)), std::min(255, int(c[2] * k)), ch, blend, alpha));
     }
-    void pulse(double x, int channel, int const* c, double fade) {
+    void pulse(double x, int ch, int const* c, double fade) {
         trig(1006, x, fmt::format("7,{},8,{},9,{},45,0,46,0.03,47,{:.2f},51,{},52,0",
-            std::min(255, c[0] + 90), std::min(255, c[1] + 90), std::min(255, c[2] + 90), fade, channel));
+            std::min(255, c[0] + 80), std::min(255, c[1] + 80), std::min(255, c[2] + 80), fade, ch));
     }
 };
 
-Out generate(Beats const& song, int diff, Theme const& th, double offset) {
-    constexpr double minGap[] = {1.7, 0.9, 0.6, 0.45, 0.45};
-    constexpr float needed[] = {1.0f, 0.8f, 0.65f, 0.5f, 0.35f};
-    constexpr int order[] = {0, 2, 1, 0, 3, 4};           // cube, ship, ball, cube, wave, spider
-    constexpr int portals[] = {12, 47, 13, 660, 1331};    // cube, ball, ship, wave, spider
-    auto const& grid = song.grid; // half beats
+// seed shapes the level, lookSeed and lookText shape the decoration
+Out generate(Beats const& song, int diff, std::string layoutText, std::string lookText, double offset,
+             unsigned seed, unsigned lookSeed) {
+    auto lower = [](std::string& s) { for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c))); };
+    lower(layoutText);
+    lower(lookText);
+    constexpr double speed[] = {311.58, 311.58, 387.42, 387.42, 468.0};
+    constexpr double jump[] = {603.7, 603.7, 616.7, 616.7, 606.4};
+    constexpr int speedPortal[] = {201, 201, 202, 202, 203};
+    constexpr double minGap[] = {1.4, 0.9, 0.55, 0.42, 0.22};
+    constexpr float needed[] = {1.0f, 0.8f, 0.6f, 0.4f, 0.15f};
+    constexpr int shipGap[] = {105, 95, 85, 75, 66}, waveGap[] = {72, 62, 52, 42, 33};
+    constexpr int portals[] = {12, 47, 13, 660, 1331}; // cube, ball, ship, wave, spider
+    constexpr char const* modeWords[] = {"cube", "ball", "ship", "wave", "spider"};
+    kSpeed = speed[diff];
+    kJumpV = jump[diff];
+    std::mt19937 rng(seed);
+    auto pick = [&](int n) { return static_cast<int>(rng() % n); };
+    std::vector<int> wanted;
+    for (int m = 0; m < 5; m++) if (layoutText.find(modeWords[m]) != std::string::npos) wanted.push_back(m);
+
+    auto const& grid = song.grid;
     int size = static_cast<int>(grid.size());
     float global = average(grid, 0, size);
-    double period = 60 / song.bpm, beat = period * kSpeed;
+    double period = 60 / song.bpm;
     auto xAt = [&](int i) { return (grid[i].time - offset) * kSpeed; };
-
     Out out;
+    out.obj(speedPortal[diff], 0, 45);
     int first = 0;
     while (first < size && grid[first].time < offset + 0.5) first++;
+    std::vector<std::pair<double, int>> sections;
 
-    for (int s = 0, from = first; from < size; s++, from += 32) {
-        int to = std::min(size, from + 32), mode = order[s % 6];
-        double start = xAt(from), end = xAt(to - 1) + beat / 2;
-        bool drop = average(grid, from, to) > global * 1.1f;
-        if (s) for (int y : {45, 130, 215, 290}) {
-            out.obj(10, start - 30, y); // normal gravity
+    int previous = -1;
+    for (int from = first; from < size; from += 16) {
+        int to = std::min(size, from + 16);
+        double start = xAt(from), end = xAt(to - 1) + period * kSpeed / 2;
+        double in = start + 0.6 * kSpeed, outX = end - 0.5 * kSpeed;
+        int mode = 0;
+        if (!wanted.empty()) mode = wanted[pick(static_cast<int>(wanted.size()))];
+        else if (previous >= 0) do mode = diff > 2 ? pick(5) : std::max(0, pick(7) - 2); while (mode == previous && mode);
+
+        // beats used by the flying and flipping modes
+        int step = mode == 3 && diff > 2 && period >= 0.4 ? 1 : (mode == 1 || mode == 4) && period < 0.45 ? 4 : 2;
+        std::vector<double> t;
+        for (int i = from; i < to; i++)
+            if ((i - first) % step == 0 && xAt(i) >= in && xAt(i) <= outX) t.push_back(xAt(i));
+        if (t.size() < 3) mode = 0;
+        if (previous >= 0) for (int y : {45, 130, 215, 290}) {
+            out.obj(10, start - 30, y);
             out.obj(portals[mode], start, y);
         }
+        previous = mode;
+        sections.push_back({start, mode});
 
-        if (mode == 0) { // cube: the level is built around the jump arc
-            std::vector<std::pair<double, float>> picks;
-            double last = -1000;
+        if (mode == 0) {
+            std::vector<double> p;
+            double last = -1e9;
             for (int i = from; i < to; i++) {
                 double x = xAt(i);
                 float loud = grid[i].power / (average(grid, i - 16, i + 17) + 1e-9f);
-                if (x < start + 220 || x > end - 200 || x - last < minGap[diff] * kSpeed - 2) continue;
-                if (grid[i].power <= global * 0.15f || loud < needed[diff] * (i % 2 ? 1.6f : 1.f)) continue;
-                picks.push_back({x, loud});
+                if (x < in || x > outX || x - last < minGap[diff] * kSpeed - 3) continue;
+                if (loud < needed[diff] * (i % 2 && diff < 4 ? 1.5f : 1.f)) continue;
+                p.push_back(x);
                 last = x;
             }
-            double h = 0;
-            for (size_t j = 0; j < picks.size(); j++) {
-                double x = picks[j].first;
-                bool lastJump = j + 1 == picks.size();
-                double D = lastJump ? 600 : picks[j + 1].first - x;
-                std::vector<int> options;
-                for (int dy : {60, 30, 0, -30, -60, -90, -120}) {
-                    int t = static_cast<int>(h) + dy;
-                    if (t < 0 || t > (diff ? 120 : 30) || t - h > 30) continue;
-                    if (landDistance(t - h) + 6 <= D) options.push_back(t);
+            int h = 0, shape = -1, chain = 0, since = 0;
+            double y = 0; // cube height at take off, above h only after an orb
+            for (size_t j = 0; j < p.size(); j++) {
+                double x = p[j], D = j + 1 < p.size() ? p[j + 1] - x : 1e5;
+                std::vector<int> can;
+                for (int to_ : {0, 30, 60, 90, 120}) {
+                    if (to_ - y > 30 || (j + 1 == p.size() && to_) || (!diff && to_ > 30)) continue;
+                    if (landDistance(to_ - y) + 8 <= D) can.push_back(to_);
                 }
-                if (options.empty()) { // no room to land yet: leave this beat out
-                    picks.erase(picks.begin() + j + 1);
-                    j--;
-                    continue;
+                auto spike = [&](double sx) {
+                    if (std::min(y + rise(sx - x - 18), y + rise(sx - x + 18)) <= 26) return;
+                    out.obj(8, sx, 15);
+                };
+                if (can.empty()) {
+                    double next = y + rise(D);
+                    if (chain >= 3 || next < 10 || next > 150 || j + 1 >= p.size()) {
+                        if (j + 1 >= p.size()) break;
+                        p.erase(p.begin() + j + 1);
+                        j--;
+                        continue;
+                    }
                 }
                 out.taps.push_back(x);
-                int t = (s % 6 == 0) == (h < 90) ? options.front() : options.back();
-                double land = x + landDistance(t - h);
-                auto hazard = [&](double sx) {
-                    if (std::min(h + rise(sx - x - 18), h + rise(sx - x + 18)) <= 26) return;
-                    if (s % 6 == 3) out.obj(98, sx, 4); // small saw blade
-                    else out.obj(diff ? 8 : 39, sx, diff ? 15 : 8);
-                };
-                if (t == 0 && h == 0) {
-                    int n = diff < 2 ? 1 : picks[j].second > 1.4f || diff > 2 ? 2 : 1;
-                    if (diff > 2 && drop) n = 3;
-                    for (int k = 0; k < n; k++) hazard(x + 67 + (k - (n - 1) / 2.0) * 30);
+                if (chain) out.obj(36, x, y + 15);
+                if (can.empty()) {
+                    for (double sx = x + 45; sx < x + D - 10; sx += 30) spike(sx);
+                    y += rise(D);
+                    chain++;
+                    continue;
+                }
+                int want = pick(3); // 0 level, 1 up, 2 down
+                if (want == shape) want = (want + 1) % 3;
+                std::vector<int> fit;
+                for (int c : can) if (want == 0 ? c == h : want == 1 ? c > h : c < h) fit.push_back(c);
+                int land_h = fit.empty() ? can[pick(static_cast<int>(can.size()))] : fit[pick(static_cast<int>(fit.size()))];
+                shape = want;
+                double land = x + landDistance(land_h - y);
+                if (land_h == 0 && y == 0) {
+                    int n = diff == 0 ? 1 : 1 + pick(2);
+                    if (diff > 2 && since > 5 && !pick(4)) { n = 3; since = 0; }
+                    since++;
+                    for (int k = 0; k < n; k++) spike(x + landDistance(0) / 2 + (k - (n - 1) / 2.0) * 30);
                 } else
-                    for (double sx = x + 45; sx <= (t ? land - 62 : x + 105); sx += 30) hazard(sx);
-                if (t > 0) {
-                    double right = lastJump ? land + 40 : x + D + 14;
-                    for (int c = static_cast<int>((land - 40) / 30); c * 30 < right; c++) out.block(c, t / 30 - 1);
+                    for (double sx = x + 45; sx <= (land_h ? land - 62 : land); sx += 30) spike(sx);
+                if (land_h) { // solid to the ground, so there is no walking underneath
+                    double right = x + D + 14;
+                    for (int c = static_cast<int>((land - 40) / 30); c * 30 < right; c++)
+                        for (int r = 0; r < land_h / 30; r++) out.block(c, r);
                 }
-                h = t;
+                h = land_h;
+                y = h;
+                chain = 0;
             }
-        } else {
-            int step = mode == 1 || mode == 4 ? std::max(1, static_cast<int>(std::ceil(0.45 / period))) : 1;
-            std::vector<double> taps;
-            for (int i = from; i < to; i += 2 * step)
-                if (xAt(i) >= start + 220 && xAt(i) <= end - 200) taps.push_back(xAt(i));
-            if (taps.size() < 3) continue;
-            out.taps.insert(out.taps.end(), taps.begin(), taps.end());
-            double a0 = taps.front(), z = taps.back();
-
-            if (mode == 1 || mode == 4) { // ball and spider: flip between floor and ceiling on the beat
-                for (int c = static_cast<int>((a0 - 60) / 30); c * 30 < end; c++) { out.block(c, 3); out.block(c, 4); }
-                for (size_t k = 0; k + 1 < taps.size(); k++) {
-                    double mid = (taps[k] + taps[k + 1]) / 2;
-                    bool floorSpike = k % 2 == 0; // the side you just left
-                    out.obj(8, mid, floorSpike ? 15 : 75, floorSpike ? 0 : 180);
-                    if (diff > 2) out.obj(8, mid + 30, floorSpike ? 15 : 75, floorSpike ? 0 : 180);
-                }
-            } else { // ship and wave: a tunnel that bends on every beat
-                auto path = [&](double x) {
-                    size_t k = 0;
-                    while (k + 1 < taps.size() && x >= taps[k + 1]) k++;
-                    double a = taps[k], D = k + 1 < taps.size() ? taps[k + 1] - a : beat;
-                    double u = std::clamp(x - a, 0.0, D);
-                    if (mode == 2) { // ship: gentle up and down
-                        double p = k % 2 ? 150 : 90, q = k % 2 ? 90 : 150;
-                        return x < a0 ? 90.0 : p + (q - p) * u / D;
-                    }
-                    if (x < a0) return 15.0; // wave: hold on the beat, let go half way
-                    if (k == 0) { double peak = (D + 105) / 2; return u < peak - 15 ? 15 + u : peak - (u - peak + 15); }
-                    return 90 + std::min(u, D - u);
-                };
-                int gap = mode == 2 ? (diff > 2 ? 65 : 80) : (diff > 2 ? 40 : 55);
-                for (int c = static_cast<int>((a0 - 30) / 30); c * 30 < z + 90; c++) {
-                    double lo = 1e9, hi = -1e9;
-                    for (int dx = 0; dx <= 30; dx += 5) { double y = path(c * 30 + dx); lo = std::min(lo, y); hi = std::max(hi, y); }
-                    int floorTop = static_cast<int>(std::floor((lo - gap) / 30));
-                    int roof = static_cast<int>(std::ceil((hi + gap) / 30));
-                    for (int r = 0; r < floorTop; r++) out.block(c, r);
-                    if (c * 30 > a0 + beat) for (int r = roof; r < roof + 2; r++) out.block(c, r);
-                    if (c % 8 == 0) out.art(1707, c * 30 + 15, (roof + 1) * 30, 904, 3, 1.3);
-                }
-            }
+            continue;
         }
 
-        // camera and colour for this section
-        double shade = mode == 0 ? 1 : mode == 2 ? 1.5 : mode == 3 ? 0.6 : 1.25;
-        out.color(start, 1000, th.bg, shade);
-        out.color(start, 1001, th.ground, shade);
-        out.trig(drop ? 27 : 23, start, "10,0.5");
-        out.trig(1913, start, fmt::format("10,0.8,30,1,85,2,371,{}", mode == 2 || mode == 3 ? 0.85 : mode ? 1.08 : 1.0));
-        out.trig(1916, start, fmt::format("28,{},29,{},10,0.8,30,1,85,2", mode == 0 ? 3 : 0, mode == 0 ? 1 : 0));
-        out.trig(2015, start, fmt::format("10,0.6,30,1,85,2,68,{}", drop ? (s % 2 ? 6 : -6) : 0));
-        out.trig(2015, start + beat * 8, "10,0.8,30,1,85,2,68,0");
-        if (drop) out.trig(1520, start, "10,0.4,75,3,84,0");
+        out.taps.insert(out.taps.end(), t.begin(), t.end());
+        double a0 = t.front(), z = t.back();
+        if (mode == 1 || mode == 4) {
+            for (int c = static_cast<int>((a0 - 60) / 30); c * 30 < end - 30; c++) { out.block(c, 3); out.block(c, 4); }
+            for (size_t k = 0; k + 1 < t.size(); k++) { // a spike on the side you just left
+                double mid = (t[k] + t[k + 1]) / 2;
+                out.obj(8, mid, k % 2 ? 75 : 15, k % 2 ? 180 : 0);
+                if (diff > 2 && t[k + 1] - t[k] > 170) out.obj(8, mid + 30, k % 2 ? 75 : 15, k % 2 ? 180 : 0);
+            }
+            continue;
+        }
+        std::vector<double> high(t.size(), 90);
+        for (size_t k = 1; k < t.size(); k++) high[k] = 90 + 30 * pick(diff > 1 ? 4 : 3) - 15;
+        high.back() = 90;
+        auto path = [&](double x) {
+            if (x < a0) return mode == 2 ? 90.0 : 15.0;
+            size_t k = 0;
+            while (k + 1 < t.size() && x >= t[k + 1]) k++;
+            double D = k + 1 < t.size() ? t[k + 1] - t[k] : t[k] - t[k - 1];
+            double u = std::clamp(x - t[k], 0.0, D);
+            if (mode == 2) return k + 1 < t.size() ? high[k] + (high[k + 1] - high[k]) * u / D : 90.0;
+            if (k == 0) { double peak = (D + 105) / 2; return u < peak - 15 ? 15 + u : peak - (u - peak + 15); }
+            return 90 + std::min(u, D - u);
+        };
+        int gap = mode == 2 ? shipGap[diff] : waveGap[diff];
+        int c0 = static_cast<int>(std::ceil(start / 30));
+        for (int c = c0; c * 30 < z + 60; c++) {
+            double lo = 1e9, hi = -1e9;
+            for (int dx = 0; dx <= 30; dx += 5) { double v = path(c * 30 + dx); lo = std::min(lo, v); hi = std::max(hi, v); }
+            int ground = std::max(0, static_cast<int>(std::floor((lo - gap) / 30)));
+            int roof = static_cast<int>(std::ceil((hi + gap) / 30));
+            if (c * 30 < a0) roof = std::max(roof, 6);
+            for (int r = 0; r < ground; r++) out.block(c, r);
+            for (int r = roof; r < (c == c0 ? 11 : roof + 3); r++) out.block(c, r); // first column seals the top
+            if (c * 30 <= a0) continue;
+            if (mode == 2 && c % (diff > 2 ? 2 : 4) == 0) {
+                out.obj(8, c * 30 + 15, ground * 30 + 15);
+                out.obj(8, c * 30 + 15, roof * 30 - 15, 180);
+            }
+            if (mode == 3 && !ground && lo > 60) out.obj(8, c * 30 + 15, 15); // no riding the floor
+        }
     }
 
-    // block art: dark body with one clean glowing outline around each shape
+    // ---- decoration ----
+    std::mt19937 look(lookSeed ^ static_cast<unsigned>(std::hash<std::string>{}(lookText)));
+    auto any = [&](int n) { return static_cast<int>(look() % n); };
+    int id = any(9);
+    for (int k = 0; k < 9; k++) {
+        std::stringstream words(kThemes[k].words);
+        for (std::string w; words >> w;) if (lookText.find(w) != std::string::npos) id = k;
+    }
+    Theme th = kThemes[id];
+    out.name = th.name;
+    struct Named { char const* word; int rgb[3]; };
+    constexpr Named colors[] = {{"red", {255, 40, 30}}, {"orange", {255, 140, 0}}, {"yellow", {255, 230, 40}},
+        {"green", {60, 255, 110}}, {"blue", {60, 160, 255}}, {"purple", {185, 90, 255}}, {"pink", {255, 95, 200}},
+        {"white", {255, 255, 255}}};
+    for (auto const& n : colors)
+        if (lookText.find(n.word) != std::string::npos) for (int k = 0; k < 3; k++) th.accent[k] = n.rgb[k];
+    bool calm = lookText.find("calm") != std::string::npos || lookText.find("minimal") != std::string::npos;
+    bool wild = lookText.find("crazy") != std::string::npos || lookText.find("intense") != std::string::npos || diff == 4;
+    int style = any(4);
+
     for (auto const& cell : out.cells) {
         int c = cell.first, r = cell.second;
         double x = c * 30 + 15, y = r * 30 + 15;
         auto open = [&](int dc, int dr) { return !out.cells.count({c + dc, r + dr}); };
         out.art(211, x, y, 900, 3);
         if (open(0, 1)) { out.art(468, x, y + 14, 901, 5); out.art(503, x, y + 25, 902, 3); }
-        if (open(0, -1) && r > 0) out.art(468, x, y - 14, 901, 5);
+        if (open(0, -1) && r > 0) { out.art(468, x, y - 14, 901, 5); out.art(503, x, y - 25, 902, 3, 1, 180); }
         if (open(-1, 0)) out.art(468, x - 14, y, 901, 5, 1, 90);
         if (open(1, 0)) out.art(468, x + 14, y, 901, 5, 1, 90);
-        if ((c * 3 + r * 5) % 11 == 0) out.art(211, x, y, 902, 5, 0.3, 45);
+        if (style == 0 && (c + r) % 2 == 0) out.art(467, x, y, 906, 5, 0.6);
+        if (style == 1) out.art(468, x, y, 906, 5, 1, 45);
+        if (style == 2 && r % 2 == 0) out.art(468, x, y, 906, 5);
+        if (style == 3 && (c * 3 + r) % 4 == 0) out.art(211, x, y, 906, 5, 0.3, 45);
     }
 
-    for (auto [channel, c] : std::initializer_list<std::pair<int, int const*>>{
-             {900, th.body}, {901, th.accent}, {904, th.alt}, {1002, th.accent}})
-        out.color(0, channel, c, 1);
-    out.color(0, 902, th.accent, 1, 1, 0.3);
-    out.color(0, 903, th.alt, 1, 1, 0.12);
+    int mix[3];
+    for (int k = 0; k < 3; k++) mix[k] = (th.bg[k] * 2 + th.accent[k]) / 3;
+    out.color(0, 900, th.body, 1);
+    out.color(0, 901, th.accent, 1);
+    out.color(0, 1002, th.accent, 1);
+    out.color(0, 902, th.accent, 1, 1, 0.35);
+    out.color(0, 903, mix, 1, 0, 0.45);
+    out.color(0, 904, th.accent, 1, 0, 0.6);
     out.color(0, 905, th.body, 1, 0, 0);
-    double length = size ? grid.back().time : 0;
-    out.trig(1346, 0, fmt::format("10,{:.0f},68,{:.0f},51,900", length, length * 20));
-    for (int i = first, n = 0; i < size; i += 2, n++) { // every beat
+    out.color(0, 906, th.accent, 1, 1, 0.3);
+    out.color(0, 907, th.body, 1, 0, 0.4);
+    double beat = period * kSpeed;
+    std::stringstream placed(out.play); // red hot glow under every spike
+    for (std::string e; std::getline(placed, e, ';');)
+        if (e.starts_with("1,8,2,")) out.art(503, std::stod(e.substr(6)), 26, 902, 3, 1.4);
+    for (int i = first, n = 0; i < size; i += 2, n++) {
         double x = xAt(i);
-        bool drop = average(grid, i - 16, i + 16) > global * 1.1f;
-        if (n % 8 == 0) out.art(th.prop, x, 210, 903, -3, 5, 0, 901);
-        if (n % 16 == 4) out.art(1019, x, 200, 903, -3, 1.8, 0, 900);
-        if (n % 2 == 0) out.art(1764, x, 160 + (n * 53) % 160, 904, -1, 0.7);
-        if (n % 8 == 4) out.art(th.sky, x, 280, 904, -1, 0.8);
-        if (n % 4 == 0) out.trig(901, x, fmt::format("28,0,29,{},10,{:.2f},30,1,85,2,51,901", n % 8 ? -15 : 15, period * 4));
+        bool loudPart = average(grid, i - 16, i + 16) > global * 1.1f;
+        // layered scenery: far towers, nearer towers with lit tops, then a glowing floor
+        for (int f = 0, tall = 1 + any(th.skyline == 3 ? 2 : 4); f < tall; f++)
+            out.art(211, x + any(30), 45 + f * 87, 903, -3, 2.9);
+        if (n % 2 == 1) {
+            int tall = 1 + any(3);
+            for (int f = 0; f < tall; f++) out.art(211, x, 30 + f * 58, 907, -1, 1.9);
+            out.art(468, x, tall * 58 + 2, 904, 1, 1.9);
+            if (th.skyline == 1) out.art(39, x, tall * 58 + 12, 907, -1, 1.9);
+            for (int f = 0; f < tall; f++) out.art(211, x, 30 + f * 58, 904, 1, 0.3, 45);
+        }
+        for (int g = 0; g * 60 < beat; g++) {
+            out.art(503, x + g * 60, 20, 902, 1, 2);
+            out.art(468, x + g * 60, 1, 901, 5, 2);
+        }
+        if (n % 4 == 2) out.art(th.prop, x, 190 + any(90), 904, -3, 2.5 + any(3) / 2.0);
+        if (n % 4 == 0) for (int f = 0, len = 2 + any(4); f < len; f++) out.art(41, x + 40, 345 - f * 30, 904, 1);
+        if (!calm || n % 4 == 0) out.art(1764, x + any(int(beat)), 60 + any(260), 904, -1, 0.4 + any(8) / 10.0);
+        if (n % (calm ? 8 : 3) == 1) out.art(any(3) ? th.prop : th.prop2, x, 255 + any(80), 904, -1, 0.8 + any(10) / 10.0, any(4) * 15);
         if (grid[i].power > global * 0.15f) {
             out.pulse(x, 902, th.accent, period * 0.6);
             if (n % 4 == 0) out.pulse(x, 901, th.accent, period);
-            if (drop && n % 2 == 0) out.pulse(x, 1000, th.bg, period * 0.8);
+            if (loudPart && !calm && n % 2 == 0) out.pulse(x, 1000, th.bg, period * 0.8);
         }
+        if (wild && loudPart && n % 4 == 2) out.trig(1520, x, "10,0.2,75,2,84,0");
+    }
+    for (size_t s = 0; s < sections.size(); s++) {
+        double x = sections[s].first;
+        int mode = sections[s].second;
+        double k = 0.7 + any(8) / 10.0;
+        out.color(x, 1000, th.bg, k);
+        out.color(x, 1001, th.ground, k);
+        constexpr int enter[] = {22, 23, 24, 27, 28};
+        out.trig(enter[any(5)], x, "10,0.5");
+        out.trig(1913, x, fmt::format("10,0.7,30,1,85,2,371,{}", mode == 2 || mode == 3 ? 0.85 : mode ? 1.1 : 1.0));
+        out.trig(1916, x, fmt::format("28,{},29,{},10,0.7,30,1,85,2", any(4), mode ? 0 : any(3)));
+        out.trig(2015, x, fmt::format("10,0.8,30,1,85,2,68,{}", calm || s % 2 == 0 ? 0 : (any(2) ? 1 : -1) * (wild ? 12 : 5)));
     }
     return out;
 }
@@ -389,18 +464,22 @@ void runBuilder(LevelEditorLayer* editor, int diff, std::string const& style, bo
     auto settings = editor->m_levelSettings;
     settings->m_startSpeed = Speed::Normal;
     settings->m_startMode = 0;
-    auto theme = makeTheme(style, beats.bpm);
-    auto out = generate(beats, diff, theme, settings->m_songOffset);
+    auto fresh = static_cast<unsigned>(std::random_device{}() ^ std::chrono::steady_clock::now().time_since_epoch().count());
+    auto seed = lookOnly ? static_cast<unsigned>(Mod::get()->getSavedValue<int64_t>("seed", 1)) : fresh;
+    std::string layout = lookOnly ? Mod::get()->getSavedValue<std::string>("layout", "") : style;
+    auto out = generate(beats, diff, layout, style, settings->m_songOffset, seed, fresh);
     if (out.taps.empty()) return alert("I did not find a beat in this song.");
     if (!lookOnly) {
         clearLayer(editor, kPlayLayer);
         editor->createObjectsFromString(out.play, true, true);
         Mod::get()->setSavedValue("built", static_cast<int64_t>(diff));
+        Mod::get()->setSavedValue("seed", static_cast<int64_t>(seed));
+        Mod::get()->setSavedValue("layout", layout);
     }
     clearLayer(editor, kDecoLayer);
     editor->createObjectsFromString(out.deco, true, true);
     Notification::create(
-        fmt::format("{} style, {} taps at {:.0f} BPM", theme.name, out.taps.size(), beats.bpm),
+        fmt::format("{} style, {} taps at {:.0f} BPM", out.name, out.taps.size(), beats.bpm),
         NotificationIcon::Success
     )->show();
 }
@@ -436,7 +515,7 @@ protected:
     bool init(LevelEditorLayer* editor) {
         if (!Popup::init(400.f, 250.f)) return false;
         m_editor = editor;
-        this->setTitle("Beat Builder 3");
+        this->setTitle("Beat Builder 4");
 
         constexpr char const* names[] = {"Easy", "Normal", "Hard", "Insane", "Demon"};
         for (int i = 0; i < 5; i++)
@@ -451,7 +530,7 @@ protected:
         m_style->setString(Mod::get()->getSavedValue<std::string>("style", ""));
         m_mainLayer->addChildAtPosition(m_style, Anchor::Center, {0.f, -5.f});
 
-        auto hint = CCLabelBMFont::create("Try: happy and jolly, demon red, ice, galaxy, neon", "chatFont.fnt");
+        auto hint = CCLabelBMFont::create("Try: demon red crazy, jolly, ocean calm, wave ship", "chatFont.fnt");
         hint->setScale(0.7f);
         m_mainLayer->addChildAtPosition(hint, Anchor::Center, {0.f, -35.f});
 
