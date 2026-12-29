@@ -1,5 +1,9 @@
 #include <Geode/Geode.hpp>
 #include <set>
+#include <map>
+#include <cstdlib>
+#include <Geode/utils/web.hpp>
+#include <Geode/utils/async.hpp>
 #include <random>
 #include <sstream>
 #include <cstdio>
@@ -122,6 +126,8 @@ float average(std::vector<Tick> const& grid, int from, int to) {
 }
 
 // ---- level generator ----
+struct Shape { std::string kind, color; float x, y, w, h, a; int r; };
+struct Plan { std::string bg, ground, accent, body, shard; std::vector<int> modes; std::vector<Shape> center, boss, scenery; };
 double kJumpV = 603.7;
 constexpr double kGravity = 2794;
 double rise(double d) { double t = d / kSpeed; return kJumpV * t - kGravity * t * t / 2; }
@@ -171,7 +177,7 @@ struct Out {
 
 // seed shapes the level, lookSeed and lookText shape the decoration
 Out generate(Beats const& song, int diff, std::string layoutText, std::string lookText, double offset,
-             unsigned seed, unsigned lookSeed) {
+             unsigned seed, unsigned lookSeed, Plan const& plan, std::vector<int> const& layoutModes, bool boss) {
     auto lower = [](std::string& s) { for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c))); };
     lower(layoutText);
     lower(lookText);
@@ -201,7 +207,10 @@ Out generate(Beats const& song, int diff, std::string layoutText, std::string lo
     while (first < size && grid[first].time < offset + 0.5) first++;
     std::vector<std::pair<double, int>> sections;
 
-    int previous = -1;
+    int previous = -1, total = (size - first + 15) / 16;
+    double bossStart = -1, bossEnd = -1;
+    struct Beam { double from, to, y; };
+    std::vector<Beam> beams;
     for (int from = first; from < size; from += 16) {
         int to = std::min(size, from + 16);
         double start = xAt(from), end = xAt(to - 1) + period * kSpeed / 2;
@@ -209,6 +218,10 @@ Out generate(Beats const& song, int diff, std::string layoutText, std::string lo
         int mode = 0;
         if (!wanted.empty()) mode = wanted[pick(static_cast<int>(wanted.size()))];
         else if (previous >= 0) do mode = diff > 2 ? pick(5) : std::max(0, pick(7) - 2); while (mode == previous && mode);
+        int part = (from - first) / 16;
+        if (!layoutModes.empty()) mode = layoutModes[part % layoutModes.size()];
+        bool bossPart = boss && total >= 5 && (part == total / 2 || part == total / 2 + 1);
+        if (bossPart) mode = part == total / 2 ? 4 : 2; // lasers to dodge, then a chase
 
         // beats used by the flying and flipping modes
         int step = mode == 3 && diff > 2 && period >= 0.4 ? 1 : (mode == 1 || mode == 4) && period < 0.45 ? 4 : 2;
@@ -216,6 +229,10 @@ Out generate(Beats const& song, int diff, std::string layoutText, std::string lo
         for (int i = from; i < to; i++)
             if ((i - first) % step == 0 && xAt(i) >= in && xAt(i) <= outX) t.push_back(xAt(i));
         if (t.size() < 3) mode = 0;
+        if (bossPart) {
+            if (bossStart < 0) bossStart = start;
+            bossEnd = end;
+        }
         if (previous >= 0) for (int y : {45, 130, 215, 290}) {
             out.obj(10, start - 30, y);
             out.obj(portals[mode], start, y);
@@ -297,6 +314,7 @@ Out generate(Beats const& song, int diff, std::string layoutText, std::string lo
             for (size_t k = 0; k + 1 < t.size(); k++) { // a spike on the side you just left
                 double mid = (t[k] + t[k + 1]) / 2;
                 out.obj(8, mid, k % 2 ? 75 : 15, k % 2 ? 180 : 0);
+                if (bossPart) beams.push_back({t[k] + 40, t[k + 1], k % 2 ? 75.0 : 15.0});
                 if (diff > 2 && t[k + 1] - t[k] > 170) out.obj(8, mid + 30, k % 2 ? 75 : 15, k % 2 ? 180 : 0);
             }
             continue;
@@ -360,13 +378,24 @@ Out generate(Beats const& song, int diff, std::string layoutText, std::string lo
     bool calm = has("calm") || has("minimal");
     bool wild = has("crazy") || has("intense") || diff == 4;
 
+    auto hex = [](std::string const& text, int* to) {
+        if (text.size() != 7 || text[0] != '#') return false;
+        long v = std::strtol(text.c_str() + 1, nullptr, 16);
+        to[0] = (v >> 16) & 255; to[1] = (v >> 8) & 255; to[2] = v & 255;
+        return true;
+    };
+    if (hex(plan.bg, th.bg)) light = false;
+    hex(plan.accent, th.accent);
+    bool ownGround = hex(plan.ground, th.ground), ownBody = hex(plan.body, th.body);
+    int shard[3];
+    bool ownShard = hex(plan.shard, shard);
     constexpr int ink[3] = {0, 0, 0}, white[3] = {255, 255, 255}, snow[3] = {226, 230, 234}, slate[3] = {105, 112, 125};
     int const* paper = light ? snow : th.bg;
-    int const* mid = light ? slate : th.accent;
+    int const* mid = ownShard ? shard : light ? slate : th.accent;
     out.color(0, 1000, paper, 1);
-    out.color(0, 1001, ink, 1);
+    out.color(0, 1001, ownGround ? th.ground : ink, 1);
     out.color(0, 1002, th.accent, 1);
-    out.color(0, 900, ink, 1);
+    out.color(0, 900, ownBody ? th.body : ink, 1);
     out.color(0, 901, th.accent, 1);
     out.color(0, 902, th.accent, 1, 1, 0.35);
     out.color(0, 903, mid, 1, 0, 0.16);
@@ -384,8 +413,36 @@ Out generate(Beats const& song, int diff, std::string layoutText, std::string lo
         out.deco += ";";
     };
 
+    std::map<std::string, int> channels; // a colour channel for every colour the design uses
+    auto channelFor = [&](std::string const& color, float alpha) {
+        int rgb[3];
+        if (!hex(color, rgb)) return 901;
+        auto key = color + std::to_string(static_cast<int>(alpha * 20));
+        auto found = channels.find(key);
+        if (found != channels.end()) return found->second;
+        int ch = 920 + static_cast<int>(channels.size() % 75);
+        out.color(0, ch, rgb, 1, 0, alpha);
+        return channels[key] = ch;
+    };
+    auto draw = [&](Shape const& d, double ox, double oy, int z, int order, std::string const& groups) {
+        constexpr struct { char const* name; int id; double base; } kinds[] = {{"circle", 497, 50}, {"ring", 236, 50},
+            {"triangle", 331, 30}, {"square", 211, 30}, {"spike", 8, 30}, {"saw", 1707, 43}, {"skull", 1596, 30},
+            {"heart", 1587, 30}, {"crystal", 3086, 30}, {"star", 1519, 15}, {"cloud", 48, 100}};
+        int obj = 497;
+        double base = 50;
+        for (auto const& k : kinds) if (d.kind == k.name) { obj = k.id; base = k.base; }
+        int ch = channelFor(d.color, d.a);
+        out.deco += fmt::format("1,{},2,{:.1f},3,{:.1f},21,{},22,{},24,{},25,{},128,{:.2f},129,{:.2f},6,{},96,1,121,1,64,1,67,1,20,91",
+            obj, ox + d.x, oy + d.y, ch, ch, z, order, d.w / base, d.h / base, d.r);
+        if (!groups.empty()) out.deco += ",57," + groups;
+        out.deco += ";";
+    };
+
     // the centrepiece follows the player, so it is always in view
     double cx = 170, cy = 205;
+    int order = 0;
+    for (auto const& d : plan.center) draw(d, cx, cy, -1, ++order, "902");
+    if (plan.center.empty()) {
     shape(497, cx, cy, 902, 262, 262, 1, -1, 0, 902); // soft glow
     shape(236, cx, cy, 901, 224, 224, 2, -1, 0, 902); // thin rim, mostly behind the black
     shape(497, cx, cy, 900, 206, 206, 3, -1, 0, 902);
@@ -399,6 +456,7 @@ Out generate(Beats const& song, int diff, std::string layoutText, std::string lo
         shape(emblem, cx, cy - 10, 901, 90, 90, 5, -1, 0, 902);
     }
     shape(497, cx + 34, cy + 16, 906, 86, 86, 7, -1, 0, 902);
+    }
     double length = size ? grid.back().time : 0;
     out.trig(901, 0, fmt::format("28,0,29,0,10,{:.0f},30,0,51,902,58,1,143,1", length + 5));
 
@@ -432,6 +490,7 @@ Out generate(Beats const& song, int diff, std::string layoutText, std::string lo
         shape(331, x + beat / 2 + any(40), tall / 2, 903, 36 + any(40), tall, 1, -3);
         if (n % 3 == 0)                                                            // drifting shards
             shape(331, x + any(90), 120 + any(190), 904, 16 + any(30), 50 + any(90), 3, -3, any(360), 900);
+        if (n % 8 == 0) for (auto const& d : plan.scenery) draw(d, x, 0, -3, 8, "");
         for (int g = 0; g * 38 < beat; g++) shape(331, x + g * 38, 11, 904, 13, 22, 4, 3);
         if (n % (calm ? 10 : 6) == 3) { // glowing bubble cluster
             double bx = x + any(80), by = 215 + any(80);
@@ -461,6 +520,40 @@ Out generate(Beats const& song, int diff, std::string layoutText, std::string lo
         out.trig(1913, x, fmt::format("10,0.7,30,1,85,2,371,{}", mode == 2 || mode == 3 ? 0.85 : mode ? 1.1 : 1.0));
         out.trig(1916, x, fmt::format("28,{},29,{},10,0.7,30,1,85,2", any(4), mode ? 0 : any(3)));
         out.trig(2015, x, fmt::format("10,0.8,30,1,85,2,68,{}", calm || s % 2 == 0 ? 0 : (any(2) ? 1 : -1) * (wild ? 10 : 4)));
+    }
+    if (bossStart >= 0) {
+        std::vector<Shape> face = plan.boss;
+        if (face.empty()) {
+            face = {{"circle", "accent", 0, 0, 220, 220, 1, 0}, {"triangle", "#000000", -80, 100, 60, 100, 1, -25},
+                {"triangle", "#000000", 80, 100, 60, 100, 1, 25}, {"circle", "#000000", 0, 0, 190, 190, 1, 0},
+                {"circle", "accent", -42, 22, 52, 34, 1, 20}, {"circle", "accent", 42, 22, 52, 34, 1, -20},
+                {"circle", "#000000", -42, 20, 12, 30, 1, 0}, {"circle", "#000000", 42, 20, 12, 30, 1, 0}};
+            for (int k = -2; k <= 2; k++) face.push_back({"spike", "#ffffff", k * 24.f, -45, 24, 30, 1, 180});
+        }
+        double bx = bossStart + 330, by = 175, length2 = (bossEnd - bossStart) / kSpeed;
+        int layer = 0;
+        for (auto const& d : face) draw(d, bx, by, 1, ++layer, "903");
+        for (int k = 0; k < 10; k++) { // health bar that drains
+            draw({"square", "#ff2030", (k - 4.5f) * 19, 0, 17, 11, 1, 0}, bx, by + 130, 3, 90, fmt::format("903.{}", 930 + k));
+            out.trig(1049, bossStart + (bossEnd - bossStart) * (10 - k) / 11, fmt::format("51,{},56,0", 930 + k));
+        }
+        out.trig(901, bossStart, fmt::format("28,0,29,0,10,{:.2f},30,0,51,903,58,1,143,1", length2));
+        int bob = 0;
+        for (double x = bossStart; x < bossEnd; x += beat * 2, bob++) {
+            out.trig(901, x, fmt::format("28,0,29,{},10,{:.2f},30,1,85,2,51,903", bob % 2 ? -18 : 18, period * 2));
+            out.trig(1520, x, "10,0.25,75,3,84,0");
+        }
+        for (auto const& beam : beams) {
+            float wide = static_cast<float>(beam.to - beam.from);
+            double mx = beam.from + wide / 2;
+            draw({"square", "#ff2030", 0, 0, wide, 34, 0.3f, 0}, mx, beam.y, 3, 1, "");
+            draw({"square", "#ffffff", 0, 0, wide, 5, 0.9f, 0}, mx, beam.y, 3, 2, "");
+        }
+        out.trig(1007, bossStart - 200, "51,902,10,0.4,35,0");
+        out.trig(1007, bossEnd + 150, "51,902,10,0.6,35,1");
+        out.trig(901, bossEnd, "28,0,29,-500,10,1.2,30,2,85,2,51,903"); // defeated
+        out.trig(1520, bossEnd, "10,1,75,6,84,0");
+        out.pulse(bossEnd, 1000, th.accent, 0.8);
     }
     return out;
 }
@@ -495,14 +588,58 @@ bool loadSong(LevelEditorLayer* editor, Beats& beats) {
     return true;
 }
 
+char const* kDesigner = R"(You are the art director for a modern Geometry Dash level. Reply with ONLY one JSON object, no markdown.
+Keys: "colors": {"bg","ground","accent","body","shard"} as "#rrggbb". "modes": 6 to 16 of "cube","ship","ball","wave","spider", the gameplay sections in order.
+"centerpiece", "boss", "scenery": arrays of shapes. A shape is {"s","x","y","w","h","c","a","r"}: s is circle, ring, triangle, square, spike, saw, skull, heart, crystal, star or cloud; w,h size (one block is 30); c "#rrggbb"; a opacity 0-1; r degrees. triangle is a right triangle with its vertical side on the right.
+centerpiece: 20-45 shapes that together clearly draw the main subject of the request, x and y within -110..110 of its middle, listed back to front. It floats behind the player, so make it big and layered.
+boss: 20-45 shapes, same coordinates, a menacing character that fits the theme, with a face.
+scenery: 8-14 shapes, x 0..900, y is height above ground (0..300), background detail repeated along the level, a at most 0.35.
+Use a tight palette, strong contrast and clear silhouettes. Follow the request closely.)";
+
+Plan parsePlan(std::string const& text) {
+    Plan plan;
+    auto parsed = matjson::parse(text);
+    if (!parsed) return plan;
+    matjson::Value const json = parsed.unwrap();
+    auto color = [&](char const* key) { return json["colors"][key].asString().unwrapOr(""); };
+    plan.bg = color("bg");
+    plan.ground = color("ground");
+    plan.accent = color("accent");
+    plan.body = color("body");
+    plan.shard = color("shard");
+    auto modes = json["modes"].asArray();
+    if (modes.isOk()) for (auto const& item : modes.unwrap()) {
+        auto name = item.asString().unwrapOr("");
+        constexpr char const* names[] = {"cube", "ball", "ship", "wave", "spider"};
+        for (int m = 0; m < 5; m++) if (name == names[m]) plan.modes.push_back(m);
+    }
+    auto read = [&](char const* key, std::vector<Shape>& into) {
+        auto list = json[key].asArray();
+        if (!list.isOk()) return;
+        for (auto const& item : list.unwrap()) {
+            if (into.size() >= 60) break;
+            auto num = [&](char const* k, double fallback) { return static_cast<float>(item[k].asDouble().unwrapOr(fallback)); };
+            into.push_back({item["s"].asString().unwrapOr("circle"), item["c"].asString().unwrapOr("accent"),
+                num("x", 0), num("y", 0), std::clamp(num("w", 30), 2.f, 400.f), std::clamp(num("h", 30), 2.f, 400.f),
+                std::clamp(num("a", 1), 0.f, 1.f), static_cast<int>(num("r", 0))});
+        }
+    };
+    read("centerpiece", plan.center);
+    read("boss", plan.boss);
+    read("scenery", plan.scenery);
+    return plan;
+}
+
 // lookOnly keeps the gameplay and only swaps the decoration
-void runBuilder(LevelEditorLayer* editor, int diff, std::string const& style, bool lookOnly) {
+void runBuilder(LevelEditorLayer* editor, int diff, std::string const& style, std::string const& design, bool boss, bool lookOnly) {
+    auto mod = Mod::get();
     if (lookOnly) {
         bool built = false;
         for (auto obj : CCArrayExt<GameObject*>(editor->m_objects))
             if (obj->m_editorLayer == kPlayLayer) built = true;
         if (!built) return alert("Build a level first, then you can restyle it.");
-        diff = static_cast<int>(Mod::get()->getSavedValue<int64_t>("built", diff));
+        diff = static_cast<int>(mod->getSavedValue<int64_t>("built", diff));
+        boss = mod->getSavedValue<bool>("built-boss", false);
     }
     Beats beats;
     if (!loadSong(editor, beats)) return;
@@ -510,23 +647,24 @@ void runBuilder(LevelEditorLayer* editor, int diff, std::string const& style, bo
     settings->m_startSpeed = Speed::Normal;
     settings->m_startMode = 0;
     auto fresh = static_cast<unsigned>(std::random_device{}() ^ std::chrono::steady_clock::now().time_since_epoch().count());
-    auto seed = lookOnly ? static_cast<unsigned>(Mod::get()->getSavedValue<int64_t>("seed", 1)) : fresh;
-    std::string layout = lookOnly ? Mod::get()->getSavedValue<std::string>("layout", "") : style;
-    auto out = generate(beats, diff, layout, style, settings->m_songOffset, seed, fresh);
+    auto seed = lookOnly ? static_cast<unsigned>(mod->getSavedValue<int64_t>("seed", 1)) : fresh;
+    std::string layout = lookOnly ? mod->getSavedValue<std::string>("layout", "") : style;
+    Plan plan = parsePlan(design);
+    auto modes = lookOnly ? parsePlan(mod->getSavedValue<std::string>("layout-design", "")).modes : plan.modes;
+    auto out = generate(beats, diff, layout, style, settings->m_songOffset, seed, fresh, plan, modes, boss);
     if (out.taps.empty()) return alert("I did not find a beat in this song.");
     if (!lookOnly) {
         clearLayer(editor, kPlayLayer);
         editor->createObjectsFromString(out.play, true, true);
-        Mod::get()->setSavedValue("built", static_cast<int64_t>(diff));
-        Mod::get()->setSavedValue("seed", static_cast<int64_t>(seed));
-        Mod::get()->setSavedValue("layout", layout);
+        mod->setSavedValue("built", static_cast<int64_t>(diff));
+        mod->setSavedValue("built-boss", boss);
+        mod->setSavedValue("seed", static_cast<int64_t>(seed));
+        mod->setSavedValue("layout", layout);
+        mod->setSavedValue("layout-design", design);
     }
     clearLayer(editor, kDecoLayer);
     editor->createObjectsFromString(out.deco, true, true);
-    Notification::create(
-        fmt::format("{} style, {} taps at {:.0f} BPM", out.name, out.taps.size(), beats.bpm),
-        NotificationIcon::Success
-    )->show();
+    Notification::create(fmt::format("Done! {} taps at {:.0f} BPM", out.taps.size(), beats.bpm), NotificationIcon::Success)->show();
 }
 } // namespace
 
@@ -534,8 +672,12 @@ class BuilderPopup : public Popup {
 protected:
     LevelEditorLayer* m_editor = nullptr;
     CCLabelBMFont* m_choice = nullptr;
+    CCLabelBMFont* m_status = nullptr;
     TextInput* m_style = nullptr;
+    async::TaskHolder<web::WebResponse> m_request; // stops by itself if the popup closes
     int m_diff = 1;
+    bool m_boss = false;
+    bool m_busy = false;
 
     void choose(int diff) {
         constexpr char const* names[] = {"Easy", "Normal", "Hard", "Insane", "Demon"};
@@ -551,36 +693,92 @@ protected:
         m_buttonMenu->addChildAtPosition(item, Anchor::Center, pos);
     }
 
+    CCLabelBMFont* label(char const* text, char const* font, float scale, CCPoint pos) {
+        auto node = CCLabelBMFont::create(text, font);
+        node->setScale(scale);
+        m_mainLayer->addChildAtPosition(node, Anchor::Center, pos);
+        return node;
+    }
+
     void apply(bool lookOnly) {
+        if (m_busy) return;
         std::string style = m_style->getString();
         Mod::get()->setSavedValue("style", style);
-        runBuilder(m_editor, m_diff, style, lookOnly);
+        auto key = Mod::get()->getSavedValue<std::string>("ai-key", "");
+        if (key.empty() || style.empty()) { // no AI: built-in themes
+            runBuilder(m_editor, m_diff, style, "", m_boss, lookOnly);
+            return;
+        }
+        m_busy = true;
+        m_status->setString("The AI is designing... keep this open");
+        auto message = matjson::makeObject({{"role", "user"}, {"content", "Level request: " + style}});
+        auto body = matjson::makeObject({{"model", "claude-sonnet-5-6"}, {"max_tokens", 16000},
+            {"system", kDesigner}, {"messages", std::vector<matjson::Value>{message}}});
+        web::WebRequest request;
+        request.header("x-api-key", key);
+        request.header("anthropic-version", "2023-06-01");
+        request.bodyJSON(body);
+        m_request.spawn(request.post("https://api.anthropic.com/v1/messages"),
+            [this, lookOnly](web::WebResponse response) { this->designed(response, lookOnly); });
+    }
+
+    void designed(web::WebResponse const& response, bool lookOnly) {
+        m_busy = false;
+        m_status->setString("");
+        auto parsed = response.json();
+        matjson::Value const json = parsed.isOk() ? parsed.unwrap() : matjson::Value();
+        if (!response.ok()) {
+            auto why = json["error"]["message"].asString().unwrapOr("Check your internet.");
+            alert(fmt::format("The AI request failed ({}). {}", response.code(), why).c_str());
+            return;
+        }
+        std::string text;
+        auto blocks = json["content"].asArray();
+        if (blocks.isOk()) for (auto const& block : blocks.unwrap())
+            if (block["type"].asString().unwrapOr("") == "text") text += block["text"].asString().unwrapOr("");
+        auto a = text.find('{'), b = text.rfind('}');
+        if (a == std::string::npos || b == std::string::npos || b < a) return alert("The AI sent no design. Try again.");
+        auto design = text.substr(a, b - a + 1);
+        if (parsePlan(design).center.empty()) return alert("The AI design came out incomplete. Try again.");
+        runBuilder(m_editor, m_diff, m_style->getString(), design, m_boss, lookOnly);
     }
 
     bool init(LevelEditorLayer* editor) {
-        if (!Popup::init(400.f, 250.f)) return false;
+        if (!Popup::init(420.f, 290.f)) return false;
         m_editor = editor;
-        this->setTitle("Beat Builder 5");
+        this->setTitle("Beat Builder 6");
 
         constexpr char const* names[] = {"Easy", "Normal", "Hard", "Insane", "Demon"};
         for (int i = 0; i < 5; i++)
-            this->button(names[i], 0.6f, {(i - 2) * 74.f, 60.f}, [this, i] { this->choose(i); });
-
-        m_choice = CCLabelBMFont::create("", "bigFont.fnt");
-        m_choice->setScale(0.45f);
-        m_mainLayer->addChildAtPosition(m_choice, Anchor::Center, {0.f, 30.f});
+            this->button(names[i], 0.6f, {(i - 2) * 76.f, 90.f}, [this, i] { this->choose(i); });
+        m_choice = this->label("", "bigFont.fnt", 0.4f, {0.f, 65.f});
         this->choose(static_cast<int>(Mod::get()->getSavedValue<int64_t>("difficulty", 1)));
 
-        m_style = TextInput::create(300.f, "Style (empty = auto)");
+        m_style = TextInput::create(340.f, "Describe your level");
+        m_style->setMaxCharCount(300);
         m_style->setString(Mod::get()->getSavedValue<std::string>("style", ""));
-        m_mainLayer->addChildAtPosition(m_style, Anchor::Center, {0.f, -5.f});
+        m_mainLayer->addChildAtPosition(m_style, Anchor::Center, {0.f, 30.f});
 
-        auto hint = CCLabelBMFont::create("Try: demon cyclops, demon red skull, jolly heart", "chatFont.fnt");
-        hint->setScale(0.7f);
-        m_mainLayer->addChildAtPosition(hint, Anchor::Center, {0.f, -35.f});
+        m_boss = Mod::get()->getSavedValue<bool>("boss", false);
+        auto toggle = CCMenuItemExt::createTogglerWithStandardSprites(0.7f, [this](CCMenuItemToggler* box) {
+            m_boss = !box->isToggled(); // the box flips after this runs
+            Mod::get()->setSavedValue("boss", m_boss);
+        });
+        toggle->toggle(m_boss);
+        m_buttonMenu->addChildAtPosition(toggle, Anchor::Center, {-55.f, -10.f});
+        this->label("Boss fight", "bigFont.fnt", 0.5f, {20.f, -10.f});
 
-        this->button("Build level", 0.8f, {-85.f, -75.f}, [this] { this->apply(false); });
-        this->button("Redecorate", 0.8f, {85.f, -75.f}, [this] { this->apply(true); });
+        this->button("Build level", 0.8f, {-85.f, -52.f}, [this] { this->apply(false); });
+        this->button("Redecorate", 0.8f, {85.f, -52.f}, [this] { this->apply(true); });
+        this->button("Paste AI key", 0.6f, {0.f, -90.f}, [this] {
+            std::string key = geode::utils::clipboard::read();
+            std::erase_if(key, [](unsigned char c) { return std::isspace(c); });
+            if (!key.starts_with("sk-ant-")) return alert("Copy your Claude API key first, then press this.");
+            Mod::get()->setSavedValue("ai-key", key);
+            m_status->setString("AI key saved on this device");
+        });
+        bool hasKey = !Mod::get()->getSavedValue<std::string>("ai-key", "").empty();
+        m_status = this->label(hasKey ? "AI is on" : "No AI key: using built-in themes", "chatFont.fnt", 0.65f, {0.f, -118.f});
         return true;
     }
 
